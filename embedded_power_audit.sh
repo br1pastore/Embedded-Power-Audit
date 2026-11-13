@@ -14,6 +14,7 @@
 #   ./embedded_power_audit.sh --suggest-only
 #   ./embedded_power_audit.sh --log audit.log
 #   ./embedded_power_audit.sh --profile ./power_profiles/imx8.heuristic.conf
+#   ./embedded_power_audit.sh --npu-only --json --npu-lib-dir /opt/nxp-ai-test/lib
 
 set -o pipefail
 
@@ -23,6 +24,8 @@ JSON_OUTPUT=0
 LOG_FILE=""
 SUGGEST_ONLY=0
 PROFILE_FILE=""
+NPU_ONLY=0
+declare -a NPU_EXTRA_LIB_DIRS=()
 TIMESTAMP="$(date +"%Y-%m-%dT%H:%M:%S%z")"
 
 TEMP_WARN_MODERATE=65
@@ -428,6 +431,154 @@ compute_confidences() {
     BACKGROUND_CONF="low"
 }
 
+# BEGIN NPU AUDIT
+# Read-only discovery. A device node, library or runtime-PM state is not proof
+# that inference runs on an NPU. EPA_NPU_ROOT is only for isolated test fixtures.
+npu_string_or_null() {
+    if [ -n "$1" ]; then printf '"%s"' "$(json_escape "$1")"; else printf null; fi
+}
+
+npu_number_or_null() {
+    if [[ "$1" =~ ^[0-9]+$ ]]; then
+        LC_ALL=C awk -v v="$1" 'BEGIN {printf "%.0f", v}'
+    else
+        printf null
+    fi
+}
+
+npu_named() {
+    local name="${1,,}"
+    [[ "$name" =~ (^|[^a-z])(npu|ethosu|ethos-u)([^a-z]|$) ]]
+}
+
+npu_probe() {
+    local root="${EPA_NPU_ROOT:-}" signature="${1,,}" p name value driver="" sep
+    local d lib found candidate df_name freq runtime gov module_version=""
+    local -a library_names=() library_dirs=() ld_dirs=()
+    root="${root%/}"
+    NPU_BACKEND=unknown
+    NPU_EXPECTED=null
+    NPU_DRIVER_VISIBLE=false
+    NPU_DEVICE_JSON=""; NPU_MODULE_JSON=""; NPU_LIBRARY_JSON=""
+    NPU_DEVFREQ_JSON=""; NPU_THERMAL_JSON=""; NPU_RUNTIME_JSON=""
+    NPU_TEXT=""; NPU_MISSING_LIBRARIES=0
+    NPU_DEVICE_COUNT=0; NPU_DEVFREQ_COUNT=0; NPU_THERMAL_COUNT=0
+    case "$signature" in
+        *imx8mp*|*imx8mplus*|*"i.mx8m plus"*)
+            NPU_BACKEND=vivante-vx; NPU_EXPECTED=true; driver=galcore ;;
+        *imx93*|*"i.mx93"*)
+            NPU_BACKEND=ethos-u; NPU_EXPECTED=true; driver=ethosu ;;
+    esac
+    for p in "$root/dev/galcore" "$root/dev"/ethosu*; do
+        [ -c "$p" ] || continue
+        NPU_DEVICE_COUNT=$((NPU_DEVICE_COUNT + 1))
+        [ -z "$NPU_DEVICE_JSON" ] || NPU_DEVICE_JSON+=,
+        NPU_DEVICE_JSON+="$(printf '{"path":"%s","shared_gpu_npu":%s}' \
+            "$(json_escape "${p#"$root"}")" "$([ "${p##*/}" = galcore ] && printf true || printf false)")"
+        NPU_TEXT+="device=${p#"$root"}"$'\n'
+    done
+    if [ -n "$driver" ]; then
+        [ ! -d "$root/sys/module/$driver" ] || NPU_DRIVER_VISIBLE=true
+        module_version="$(safe_cat "$root/sys/module/$driver/version")"
+    fi
+    NPU_MODULE_JSON="$(printf '{"name":%s,"sysfs_visible":%s,"version":%s}' \
+        "$(npu_string_or_null "$driver")" "$NPU_DRIVER_VISIBLE" "$(npu_string_or_null "$module_version")")"
+
+    # Discovery only: filenames do not validate ELF contents, dependencies or ABI.
+    case "$NPU_BACKEND" in
+        vivante-vx)
+            library_names=(libvx_delegate.so libtensorflow-lite.so libtim-vx.so libOpenVX.so libGAL.so libVSC.so libNNVXCBinary-evis2.so libNNGPUBinary-evis2.so) ;;
+        ethos-u) library_names=(libethosu_delegate.so) ;;
+    esac
+    IFS=: read -r -a ld_dirs <<< "${LD_LIBRARY_PATH:-}"
+    library_dirs=("${NPU_EXTRA_LIB_DIRS[@]}" "${ld_dirs[@]}" /usr/lib /usr/lib64 /lib /lib64 /usr/local/lib)
+    for lib in "${library_names[@]}"; do
+        found=""
+        for d in "${library_dirs[@]}"; do
+            # Empty/relative loader search entries are deliberately not inspected.
+            [[ "$d" = /* ]] || continue
+            for candidate in "$root$d/$lib" "$root$d/$lib".*; do
+                [ -f "$candidate" ] && [ -r "$candidate" ] && [ -s "$candidate" ] || continue
+                found="${candidate#"$root"}"
+                break 2
+            done
+        done
+        [ -n "$found" ] || NPU_MISSING_LIBRARIES=$((NPU_MISSING_LIBRARIES + 1))
+        [ -z "$NPU_LIBRARY_JSON" ] || NPU_LIBRARY_JSON+=,
+        NPU_LIBRARY_JSON+="$(printf '{"name":"%s","observed_path":%s}' \
+            "$(json_escape "$lib")" "$(npu_string_or_null "$found")")"
+        NPU_TEXT+="library=$lib path=${found:-not_observed}"$'\n'
+    done
+
+    # Only explicitly NPU-named devfreq entries; never substitute CPU/GPU clocks.
+    for p in "$root/sys/class/devfreq"/*; do
+        [ -d "$p" ] || continue
+        df_name="$(safe_cat "$p/name")"
+        npu_named "${p##*/} $df_name" || continue
+        freq="$(safe_cat "$p/cur_freq")"
+        runtime="$(safe_cat "$p/device/power/runtime_status")"
+        gov="$(safe_cat "$p/governor")"
+        NPU_DEVFREQ_COUNT=$((NPU_DEVFREQ_COUNT + 1))
+        [ -z "$NPU_DEVFREQ_JSON" ] || NPU_DEVFREQ_JSON+=,
+        NPU_DEVFREQ_JSON+="$(printf '{"source":"%s","identification":"name_match","current_frequency_hz":%s,"governor":%s,"runtime_status":%s}' \
+            "$(json_escape "${p#"$root"}")" "$(npu_number_or_null "$freq")" \
+            "$(npu_string_or_null "$gov")" "$(npu_string_or_null "$runtime")")"
+        NPU_TEXT+="devfreq=${p#"$root"} cur_freq_hz=$(npu_number_or_null "$freq") runtime=${runtime:-unknown}"$'\n'
+    done
+    for p in "$root/sys/class/thermal"/thermal_zone*; do
+        [ -d "$p" ] || continue
+        name="$(safe_cat "$p/type")"
+        npu_named "$name" || continue
+        value="$(safe_cat "$p/temp")"
+        # Thermal ABI uses millidegrees C, including negative temperatures.
+        if [[ "$value" =~ ^-?[0-9]+$ ]]; then
+            value="$(LC_ALL=C awk -v v="$value" 'BEGIN {printf "%.0f", v}')"
+        else value=null; fi
+        NPU_THERMAL_COUNT=$((NPU_THERMAL_COUNT + 1))
+        [ -z "$NPU_THERMAL_JSON" ] || NPU_THERMAL_JSON+=,
+        NPU_THERMAL_JSON+="$(printf '{"source":"%s/temp","type":"%s","temperature_mC":%s}' \
+            "$(json_escape "${p#"$root"}")" "$(json_escape "$name")" "$value")"
+        NPU_TEXT+="thermal=$name temperature_mC=$value"$'\n'
+    done
+    for p in "$root/sys/bus/platform/devices"/*; do
+        [ -d "$p" ] || continue
+        npu_named "${p##*/}" || continue
+        value="$(safe_cat "$p/power/runtime_status")"
+        [ -n "$value" ] || continue
+        [ -z "$NPU_RUNTIME_JSON" ] || NPU_RUNTIME_JSON+=,
+        NPU_RUNTIME_JSON+="$(printf '{"source":"%s/power/runtime_status","state":"%s"}' \
+            "$(json_escape "${p#"$root"}")" "$(json_escape "$value")")"
+        NPU_TEXT+="runtime=${p#"$root"} state=$value"$'\n'
+    done
+}
+
+npu_print_json() {
+    printf '{"schema_version":1,"backend_hint":"%s","hardware_expected_by_family":%s,' "$NPU_BACKEND" "$NPU_EXPECTED"
+    printf '"device_nodes":[%s],"driver_module":%s,"libraries":[%s],' "$NPU_DEVICE_JSON" "$NPU_MODULE_JSON" "$NPU_LIBRARY_JSON"
+    printf '"devfreq":[%s],"thermal_zones":[%s],"runtime_pm":[%s],' "$NPU_DEVFREQ_JSON" "$NPU_THERMAL_JSON" "$NPU_RUNTIME_JSON"
+    printf '"utilization_pct":null,"power_mw":null,"inference_verified":null,"runtime_abi_verified":null,'
+    printf '"notes":["Read-only capability discovery, not an inference test.",'
+    printf '"Platform family hints do not verify the exact SKU or hardware availability.",'
+    printf '"galcore is shared by GPU/NPU; a node does not prove NPU execution.",'
+    printf '"Library presence does not prove ABI compatibility or complete dependencies.",'
+    printf '"Name-matched devfreq/thermal entries must be checked against the board BSP.",'
+    printf '"Runtime PM active is not utilization; missing metrics are unknown, not zero.",'
+    printf '"CPU/SoC temperature is not substituted for an NPU sensor.",'
+    printf '"The legacy heuristic power estimate excludes NPU power."]}'
+}
+
+npu_print_text() {
+    local line
+    log "[NPU] Backend hint: $NPU_BACKEND  Expected by family: $NPU_EXPECTED"
+    log "[NPU] Device nodes: $NPU_DEVICE_COUNT  Driver module visible: $NPU_DRIVER_VISIBLE"
+    while IFS= read -r line; do [ -z "$line" ] || log "[NPU] $line"; done <<< "$NPU_TEXT"
+    log "[NPU] Dedicated devfreq entries: $NPU_DEVFREQ_COUNT  Dedicated thermal zones: $NPU_THERMAL_COUNT"
+    log "[NPU] Utilization: unknown  Power: unknown  Inference/ABI verification: not performed"
+    log "[NPU] galcore may serve GPU/NPU; device/library presence and runtime PM do not prove inference."
+    log "[NPU] CPU/SoC sensors are not NPU sensors. Heuristic power total excludes NPU."
+}
+# END NPU AUDIT
+
 while [[ $# -gt 0 ]]; do
     case "$1" in
         -j|--json)
@@ -435,6 +586,7 @@ while [[ $# -gt 0 ]]; do
             shift
             ;;
         -l|--log)
+            [ "$#" -ge 2 ] || { echo 'Missing --log path' >&2; exit 2; }
             LOG_FILE="$2"
             shift 2
             ;;
@@ -443,11 +595,23 @@ while [[ $# -gt 0 ]]; do
             shift
             ;;
         -p|--profile)
+            [ "$#" -ge 2 ] || { echo 'Missing --profile path' >&2; exit 2; }
             PROFILE_FILE="$2"
+            shift 2
+            ;;
+        --npu-only)
+            NPU_ONLY=1
+            shift
+            ;;
+        --npu-lib-dir)
+            [ "$#" -ge 2 ] && [[ "$2" = /* ]] || { echo '--npu-lib-dir requires an absolute directory' >&2; exit 2; }
+            NPU_EXTRA_LIB_DIRS+=("$2")
             shift 2
             ;;
         -h|--help)
             echo "Usage: $0 [-j|--json] [-l|--log FILE] [-s|--suggest-only] [-p|--profile FILE]"
+            echo '       [--npu-only] [--npu-lib-dir ABSOLUTE_DIR] (repeatable)'
+            echo 'NPU discovery is read-only; unknown usage/power remain null.'
             exit 0
             ;;
         *)
@@ -483,6 +647,15 @@ for soc_id_file in /sys/devices/soc0/soc_id /sys/devices/system/soc/soc0/id; do
 done
 
 PLATFORM_FAMILY="$(detect_platform_family "$MODEL" "$COMPATIBLE" "$SOC_ID")"
+npu_probe "$MODEL $COMPATIBLE $SOC_ID"
+if [ "$NPU_ONLY" -eq 1 ]; then
+    if [ "$JSON_OUTPUT" -eq 1 ]; then
+        printf '{"npu":'; npu_print_json; printf '}\n'
+    else
+        npu_print_text
+    fi
+    exit 0
+fi
 
 QCOM_DEVFREQ_COUNT=0
 QCOM_REMOTEPROC_COUNT=0
@@ -1237,6 +1410,11 @@ BACKGROUND_EST_PCT=$((100 * BACKGROUND_EST_MW / EST_TOTAL_MW))
 
 compute_confidences
 
+if [ "$NPU_EXPECTED" = true ] || [ "$NPU_DEVICE_COUNT" -gt 0 ]; then
+    SUGGESTIONS+=("NPU: device/librerie non provano inferenza. Verificare delegate e risultati applicativi; uso e potenza NPU non sono dedotti dal carico CPU.")
+    SUGGESTIONS+=("La stima euristica di potenza esclude la NPU: non usarla per confrontare consumi CPU/NPU o stimare risparmi energetici.")
+fi
+
 if [ "$JSON_OUTPUT" -eq 1 ]; then
     printf '{\n'
     printf '  "host":"%s",\n' "$(json_escape "$HOSTNAME")"
@@ -1245,6 +1423,7 @@ if [ "$JSON_OUTPUT" -eq 1 ]; then
     printf '  "platform_family":"%s",\n' "$(json_escape "$PLATFORM_FAMILY")"
     printf '  "model":"%s",\n' "$(json_escape "$MODEL")"
     printf '  "soc_id":"%s",\n' "$(json_escape "$SOC_ID")"
+    printf '  "npu":'; npu_print_json; printf ',\n'
     if is_qualcomm_platform; then
         printf '  "qualcomm":{"devfreq_devices":%d,"remoteproc_devices":%d,"devfreq_summary":"%s","remoteproc_summary":"%s"},\n' \
             "$QCOM_DEVFREQ_COUNT" "$QCOM_REMOTEPROC_COUNT" \
@@ -1282,6 +1461,8 @@ if [ "$JSON_OUTPUT" -eq 1 ]; then
     printf '  "power_estimation_profile":"%s",\n' "$(json_escape "$PROFILE_NAME")"
     printf '  "power_estimation_profile_source":"%s",\n' "$(json_escape "$PROFILE_SOURCE")"
     printf '  "power_estimation_mode":"heuristic",\n'
+    printf '  "power_estimation_includes_npu":false,\n'
+    printf '  "power_estimation_scope":"heuristic_components_only_excludes_npu",\n'
     printf '  "recommended_profile":"%s",\n' "$(json_escape "$RECOMMENDED_PROFILE")"
     printf '  "power_estimation_total_mw":%d,\n' "$EST_TOTAL_MW"
     printf '  "power_estimation":{\n'
@@ -1380,8 +1561,10 @@ else
         fi
         
         log "[MEM] Used: ${mem_used_pct}%"
+        npu_print_text
 
         log "[POWER ESTIMATE] Profile: $PROFILE_NAME  Total(est): ${EST_TOTAL_MW} mW"
+        log "[POWER ESTIMATE] NPU power excluded; not a measured board total or a CPU/NPU energy comparison."
 
         if [ "$GENERIC_FALLBACK" -eq 1 ]; then
             log "[POWER ESTIMATE] Generic fallback profile in use: estimates are coarse and comparative-only."
