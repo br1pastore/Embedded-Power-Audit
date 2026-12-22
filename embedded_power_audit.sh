@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 
 # Embedded Linux power audit utility.
-# Current platform detection targets NXP i.MX6 / i.MX8 / i.MX93,
+# Current platform detection targets NXP i.MX6 / i.MX8 / i.MX93 / i.MX94,
 # Raspberry Pi, Qualcomm Linux platforms including QRB2210 / Arduino UNO Q
 # and Dragonwing IQ8 / QCS8275 (e.g. Toradex Aquila IQ8), plus Xilinx
 # Zynq-7000 platforms such as MicroZed / ZedBoard.
@@ -191,6 +191,8 @@ detect_platform_family() {
         echo "Qualcomm"
     elif echo "$model $compatible $soc_id" | grep -Eqi 'raspberry|bcm27'; then
         echo "Raspberry Pi"
+    elif echo "$model $compatible $soc_id" | grep -Eqi 'i[._ -]?mx[._ -]?94(3)?([^0-9]|$)|fsl,imx943'; then
+        echo "i.MX94"
     elif echo "$model $compatible $soc_id" | grep -qi 'imx93'; then
         echo "i.MX93"
     elif echo "$model $compatible $soc_id" | grep -qi 'imx8'; then
@@ -349,6 +351,11 @@ load_power_profile() {
                 RECOMMENDED_PROFILE="$SCRIPT_DIR/power_profiles/raspberrypi.heuristic.conf"
             ;;
 
+        "i.MX94")
+            [ -r "$SCRIPT_DIR/power_profiles/imx94.heuristic.conf" ] && \
+                RECOMMENDED_PROFILE="$SCRIPT_DIR/power_profiles/imx94.heuristic.conf"
+            ;;
+
         "i.MX93")
             [ -r "$SCRIPT_DIR/power_profiles/imx93.heuristic.conf" ] && \
                 RECOMMENDED_PROFILE="$SCRIPT_DIR/power_profiles/imx93.heuristic.conf"
@@ -448,7 +455,7 @@ npu_number_or_null() {
 
 npu_named() {
     local name="${1,,}"
-    [[ "$name" =~ (^|[^a-z])(npu|ethosu|ethos-u)([^a-z]|$) ]]
+    [[ "$name" =~ (^|[^a-z])(npu|ethosu|ethos-u|neutron)([^a-z]|$) ]]
 }
 
 npu_probe() {
@@ -468,7 +475,11 @@ npu_probe() {
             NPU_BACKEND=vivante-vx; NPU_EXPECTED=true; driver=galcore ;;
         *imx93*|*"i.mx93"*)
             NPU_BACKEND=ethos-u; NPU_EXPECTED=true; driver=ethosu ;;
+        *imx943*|*imx94*|*"i.mx94"*|*"i.mx943"*)
+            NPU_BACKEND=neutron; NPU_EXPECTED=true ;;
     esac
+    # Neutron driver/device-node ABI is BSP-specific: do not infer a node
+    # or a userspace delegate from the SoC family alone.
     for p in "$root/dev/galcore" "$root/dev"/ethosu*; do
         [ -c "$p" ] || continue
         NPU_DEVICE_COUNT=$((NPU_DEVICE_COUNT + 1))
@@ -695,6 +706,49 @@ if is_qualcomm_platform; then
             QCOM_REMOTEPROC_INFO+="$(basename "$qcom_rp")|name=${qcom_rp_name:-n/d}|state=${qcom_rp_state:-n/d}"$'\n'
             qcom_rp_seen=$((qcom_rp_seen + 1))
         done
+    fi
+fi
+
+
+# i.MX94 / i.MX943: read-only observability, not an SCMI low-power test.
+IMX94_SCMI_COUNT=0
+IMX94_SCMI_SAMPLE=""
+IMX94_REMOTEPROC_COUNT=0
+IMX94_REMOTEPROC_INFO=""
+IMX94_GENPD_COUNT=0
+IMX94_GENPD_ON=0
+IMX94_GENPD_INFO=""
+if [ "$PLATFORM_FAMILY" = "i.MX94" ]; then
+    for d in /sys/bus/scmi/devices/*; do
+        [ -e "$d" ] || continue
+        IMX94_SCMI_COUNT=$((IMX94_SCMI_COUNT + 1))
+        if [ "$IMX94_SCMI_COUNT" -le 12 ]; then
+            IMX94_SCMI_SAMPLE+="${d##*/}"$'\n'
+        fi
+    done
+    for d in /sys/class/remoteproc/remoteproc*; do
+        [ -d "$d" ] || continue
+        IMX94_REMOTEPROC_COUNT=$((IMX94_REMOTEPROC_COUNT + 1))
+        if [ "$IMX94_REMOTEPROC_COUNT" -le 12 ]; then
+            rp_name="$(safe_cat "$d/name")"
+            rp_state="$(safe_cat "$d/state")"
+            IMX94_REMOTEPROC_INFO+="${d##*/}|name=${rp_name:-unknown}|state=${rp_state:-unknown}"$'\n'
+        fi
+    done
+    # genpd debugfs is optional and its textual format is not a stable ABI.
+    # Only identify readable domains; 'on' is diagnostic, not power in mW.
+    if [ -r /sys/kernel/debug/pm_genpd/pm_genpd_summary ]; then
+        while IFS= read -r pdline; do
+            case "$pdline" in
+                *' on '*|*' off '*)
+                    IMX94_GENPD_COUNT=$((IMX94_GENPD_COUNT + 1))
+                    case "$pdline" in *' on '*) IMX94_GENPD_ON=$((IMX94_GENPD_ON + 1));; esac
+                    if [ "$IMX94_GENPD_COUNT" -le 12 ]; then
+                        IMX94_GENPD_INFO+="$pdline"$'\n'
+                    fi
+                    ;;
+            esac
+        done < /sys/kernel/debug/pm_genpd/pm_genpd_summary
     fi
 fi
 
@@ -1114,6 +1168,12 @@ if [ -r /sys/kernel/debug/wakeup_sources ]; then
 fi
 
 # Heuristic suggestions
+if [ "$PLATFORM_FAMILY" = "i.MX94" ]; then
+    SUGGESTIONS+=("i.MX94: SCMI e System Manager possono gestire risorse non osservabili da Linux; la sola attivita CPU non prova il low-power mode.")
+    [ "$IMX94_SCMI_COUNT" -eq 0 ] && SUGGESTIONS+=("i.MX94: nessun device SCMI visibile in /sys/bus/scmi/devices; verificare esposizione e configurazione del BSP.")
+    SUGGESTIONS+=("i.MX94: verificare M7/M33, NPU, periferiche e domini energetici durante idle; non dedurre il loro consumo dal CPU usage.")
+fi
+
 if [ -z "$GOV" ]; then
     SUGGESTIONS+=("Governor non disponibile: verificare supporto cpufreq/cpufreq-dt nel kernel e nel device tree.")
 elif [ "$GOV" != "powersave" ] && [ "$CPU_USAGE_PCT" -lt 20 ]; then
@@ -1424,6 +1484,14 @@ if [ "$JSON_OUTPUT" -eq 1 ]; then
     printf '  "model":"%s",\n' "$(json_escape "$MODEL")"
     printf '  "soc_id":"%s",\n' "$(json_escape "$SOC_ID")"
     printf '  "npu":'; npu_print_json; printf ',\n'
+    if [ "$PLATFORM_FAMILY" = "i.MX94" ]; then
+        printf '  "imx94":{"scmi_device_count":%d,"scmi_device_sample":"%s","remoteproc_count":%d,"remoteproc_summary":"%s","genpd_debugfs_domain_count":%d,"genpd_debugfs_on_count":%d,"genpd_debugfs_sample":"%s","low_power_mode_verified":null,"power_mw":null},\n' \
+            "$IMX94_SCMI_COUNT" "$(json_escape "$IMX94_SCMI_SAMPLE")" \
+            "$IMX94_REMOTEPROC_COUNT" "$(json_escape "$IMX94_REMOTEPROC_INFO")" \
+            "$IMX94_GENPD_COUNT" "$IMX94_GENPD_ON" "$(json_escape "$IMX94_GENPD_INFO")"
+    else
+        printf '  "imx94":null,\n'
+    fi
     if is_qualcomm_platform; then
         printf '  "qualcomm":{"devfreq_devices":%d,"remoteproc_devices":%d,"devfreq_summary":"%s","remoteproc_summary":"%s"},\n' \
             "$QCOM_DEVFREQ_COUNT" "$QCOM_REMOTEPROC_COUNT" \
@@ -1518,6 +1586,12 @@ else
                     log "  $qline"
                 done <<< "$QCOM_REMOTEPROC_INFO"
             fi
+        fi
+        if [ "$PLATFORM_FAMILY" = "i.MX94" ]; then
+            log "[i.MX94] SCMI devices: $IMX94_SCMI_COUNT  remoteproc: $IMX94_REMOTEPROC_COUNT  genpd(debugfs): $IMX94_GENPD_COUNT"
+            [ -z "$IMX94_SCMI_SAMPLE" ] || log "[i.MX94 SCMI] ${IMX94_SCMI_SAMPLE%$'\n'}"
+            [ -z "$IMX94_REMOTEPROC_INFO" ] || log "[i.MX94 REMOTEPROC] ${IMX94_REMOTEPROC_INFO%$'\n'}"
+            log "[i.MX94] Low-power mode / actual power: not verified (read-only discovery)"
         fi
         [ -n "$TEMP_TYPE" ] && log "[SYSTEM] Thermal zone type: $TEMP_TYPE"
         log ""
